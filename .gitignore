@@ -1,0 +1,11 @@
+# Binaries
+*.bin
+!prev_model.bin
+!resources/nlp_model.bin
+
+# Build output
+/data/
+
+# Go workspace (local multi-repo dev only)
+go.work
+go.work.sum

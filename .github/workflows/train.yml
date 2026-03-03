@@ -2,8 +2,8 @@ name: Train NLP Model
 
 on:
   schedule:
-    # Weekly on Monday at 02:00 UTC
-    - cron: "0 2 * * 1"
+    # Monthly on the 1st at 02:00 UTC
+    - cron: "0 2 1 * *"
   workflow_dispatch:
     inputs:
       amass_version:
@@ -23,40 +23,88 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
           cache: true
 
-      - name: Download Rapid7 FDNS dataset (latest)
-        # Rapid7 Open Data is publicly available at data.rapid7.com.
-        # The dataset is large (~10 GB compressed). We stream only the
-        # A-record file which contains ~3 billion hostnames.
+      - name: Download operator contributions
+        # Contributions are scrubbed nlp_learned.bin deltas uploaded by consenting operators
+        # via amass --nlp-sync. They land in the "contributions" release tag. This step is
+        # optional — the tag may not exist on the first run or when no operators have
+        # contributed since the last training cycle.
         run: |
-          mkdir -p data
-          # List latest FDNS A-record dataset and download it.
-          # We use curl with --max-filesize as a safeguard.
-          FDNS_URL=$(curl -sSf \
-            "https://opendata.rapid7.com/sonar.fdns_v2/" \
-            | grep -oP 'href="\Khttps://[^"]+fdns_a\.json\.gz' \
-            | tail -1)
-          if [ -n "$FDNS_URL" ]; then
-            echo "Downloading $FDNS_URL"
-            curl -L --max-filesize 15000000000 -o data/fdns_a.json.gz "$FDNS_URL" || true
+          mkdir -p data/contributions
+          gh release download contributions \
+            --repo ${{ github.repository }} \
+            --dir data/contributions \
+            --pattern "*.bin" 2>/dev/null || true
+          echo "Contributions downloaded: $(ls data/contributions/*.bin 2>/dev/null | wc -l)"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Aggregate operator contributions
+        run: |
+          inputs=()
+          for f in data/contributions/*.bin; do
+            [ -f "$f" ] && inputs+=(--input "$f")
+          done
+          if [ "${#inputs[@]}" -gt 0 ]; then
+            go run ./cmd/aggregate "${inputs[@]}" --scale 0.1 --output data/aggregated_contribs.bin
           else
-            echo "Could not determine FDNS URL; skipping Rapid7 dataset"
+            echo "No contributions to aggregate; skipping"
+          fi
+
+      - name: Download SecLists subdomain wordlist (top 1 million)
+        # SecLists is publicly available on GitHub (~8.5 MB compressed).
+        # The file uses a "COUNT LABEL" format; the trainer handles this natively.
+        run: |
+          set -euo pipefail
+          mkdir -p data
+          curl -sSfL \
+            "https://github.com/danielmiessler/SecLists/raw/master/Discovery/DNS/subdomains-top1million-full.7z" \
+            -o data/subdomains-top1million-full.7z
+          7z e data/subdomains-top1million-full.7z -odata/ -y
+          rm data/subdomains-top1million-full.7z
+          # Log checksum for supply-chain audit trail
+          echo "SecLists SHA256: $(sha256sum data/subdomains-top1million-full.txt | awk '{print $1}')"
+          LINES=$(wc -l < data/subdomains-top1million-full.txt)
+          echo "SecLists lines: $LINES"
+          if [ "$LINES" -lt 1000000 ]; then
+            echo "ERROR: SecLists wordlist has only $LINES lines; expected at least 1,000,000. Aborting."
+            exit 1
+          fi
+
+      - name: Download Tranco top-1M with subdomains
+        # Tranco combines CrUX, Farsight, Majestic, Cloudflare Radar, and Cisco Umbrella.
+        # The subdomains variant includes full FQDNs (e.g. api.example.com).
+        # Format: CSV "rank,fqdn" — the trainer handles this natively.
+        run: |
+          set -euo pipefail
+          mkdir -p data
+          curl -sSfL \
+            "https://tranco-list.eu/top-1m-incl-subdomains.csv.zip" \
+            -o data/tranco.zip
+          # Extract the single CSV entry by name to prevent multi-file concatenation
+          TRANCO_ENTRY=$(unzip -Z1 data/tranco.zip | head -n 1)
+          unzip -p data/tranco.zip "$TRANCO_ENTRY" > data/tranco.csv
+          rm data/tranco.zip
+          # Log checksum for supply-chain audit trail
+          echo "Tranco SHA256: $(sha256sum data/tranco.csv | awk '{print $1}')"
+          LINES=$(wc -l < data/tranco.csv)
+          echo "Tranco lines: $LINES"
+          if [ "$LINES" -lt 500000 ]; then
+            echo "ERROR: Tranco list has only $LINES lines; expected at least 500,000. Aborting."
+            exit 1
           fi
 
       - name: Download crt.sh CT log dump (recent, sampled)
-        # crt.sh provides a Postgres dump. We use the public API instead
-        # for a lightweight sample of recently-seen FQDNs.
+        # Lightweight live sample of recently-seen FQDNs from the crt.sh public API.
         run: |
           mkdir -p data
-          # Fetch a broad sample of unique hostnames from crt.sh for the
-          # most common TLDs. The API returns JSON; we extract name_value.
           for tld in com net org io dev app; do
             curl -sSf \
               "https://crt.sh/?q=%25.$tld&output=json&limit=10000" \
@@ -77,8 +125,10 @@ jobs:
       - name: Train model
         run: |
           INPUTS=""
-          [ -f data/fdns_a.json.gz ]     && INPUTS="$INPUTS --input data/fdns_a.json.gz"
-          [ -f data/ct_hostnames.txt ]   && INPUTS="$INPUTS --input data/ct_hostnames.txt"
+          [ -f data/aggregated_contribs.bin ]        && INPUTS="$INPUTS --input data/aggregated_contribs.bin"
+          [ -f data/subdomains-top1million-full.txt ] && INPUTS="$INPUTS --input data/subdomains-top1million-full.txt"
+          [ -f data/tranco.csv ]                     && INPUTS="$INPUTS --input data/tranco.csv"
+          [ -f data/ct_hostnames.txt ]               && INPUTS="$INPUTS --input data/ct_hostnames.txt"
           if [ -z "$INPUTS" ]; then
             echo "No training data available; aborting"
             exit 1
@@ -89,25 +139,53 @@ jobs:
             --output nlp_model.bin
           ls -lh nlp_model.bin
 
-      - name: Generate release tag
-        id: tag
+      - name: Compute model delta
         run: |
           DATE=$(date +%Y%m%d)
-          AMASS_VER="${{ github.event.inputs.amass_version || 'latest' }}"
-          echo "tag=model-${DATE}-${AMASS_VER}" >> "$GITHUB_OUTPUT"
+          DELTA_FILE="nlp_delta_${DATE}.bin"
+          go run ./cmd/mkdelta \
+            --prev prev_model.bin \
+            --new nlp_model.bin \
+            --output "$DELTA_FILE"
+          ls -lh "$DELTA_FILE"
+          echo "DELTA_FILE=$DELTA_FILE" >> "$GITHUB_ENV"
+
+      - name: Update prev_model.bin
+        run: |
+          cp nlp_model.bin prev_model.bin
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add prev_model.bin
+          git commit -m "chore: update prev_model.bin for delta baseline [skip ci]"
+          git push
+
+      - name: Generate release tag
+        id: tag
+        env:
+          # Pass user input through env var (not inline ${{ }}) to prevent shell injection.
+          AMASS_VER: ${{ github.event.inputs.amass_version || 'latest' }}
+        run: |
+          DATE=$(date +%Y%m%d)
+          # Sanitize to alphanumeric, dots, and hyphens only.
+          AMASS_VER_CLEAN=$(printf '%s' "$AMASS_VER" | tr -cd '[:alnum:].-')
+          echo "tag=model-${DATE}-${AMASS_VER_CLEAN}" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release and upload model
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b # v2.5.0
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
           name: "NLP Model ${{ steps.tag.outputs.tag }}"
           body: |
             Character 4-gram language model trained on:
-            - Rapid7 FDNS Open Data (A records)
+            - SecLists subdomains-top1million-full (danielmiessler/SecLists)
+            - Tranco top-1M with subdomains (tranco-list.eu)
             - crt.sh Certificate Transparency log sample
+            - Operator contributions (if any received since last run)
 
             Target amass version: ${{ github.event.inputs.amass_version || 'latest' }}
 
             Generated: ${{ github.run_id }}
-          files: nlp_model.bin
+          files: |
+            nlp_model.bin
+            ${{ env.DELTA_FILE }}
           make_latest: true

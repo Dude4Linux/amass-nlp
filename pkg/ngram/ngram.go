@@ -16,7 +16,6 @@ import (
 	"math/rand"
 	"os"
 	"strings"
-	"unicode"
 )
 
 const (
@@ -119,6 +118,10 @@ func (m *NgramModel) Score(label string) float64 {
 func (m *NgramModel) Generate(seed string, n int, rng *rand.Rand) []string {
 	if n <= 0 {
 		return nil
+	}
+	// Hard cap prevents excessive allocation from untrusted callers.
+	if n > 1000 {
+		n = 1000
 	}
 
 	// We generate 5× candidates and then take the top n after scoring.
@@ -227,6 +230,8 @@ func (m *NgramModel) sampleLabel(seed string, rng *rand.Rand, vocabSize float64)
 // If positive is true the n-grams in the label are incremented (good candidate was confirmed).
 // If positive is false the n-grams are decremented (structural invalidity signal).
 // weight is the multiplier applied to the increment/decrement (e.g. learnRate * 10).
+// Callers must hold an exclusive lock if Reinforce is called concurrently with itself,
+// Score, Generate, or Save on the same model instance.
 func (m *NgramModel) Reinforce(label string, positive bool, weight uint32) {
 	label = strings.ToLower(strings.TrimSpace(label))
 	if label == "" {
@@ -243,8 +248,18 @@ func (m *NgramModel) Reinforce(label string, positive bool, weight uint32) {
 			if m.Counts[ctx] == nil {
 				m.Counts[ctx] = make(map[byte]uint32)
 			}
-			m.Counts[ctx][next] += weight
-			m.Total[ctx] += weight
+			// Saturating add: prevent uint32 wrap-around on repeated reinforcement.
+			const maxUint32 = ^uint32(0)
+			if m.Counts[ctx][next] <= maxUint32-weight {
+				m.Counts[ctx][next] += weight
+			} else {
+				m.Counts[ctx][next] = maxUint32
+			}
+			if m.Total[ctx] <= maxUint32-weight {
+				m.Total[ctx] += weight
+			} else {
+				m.Total[ctx] = maxUint32
+			}
 		} else {
 			// Decrement but never below zero
 			if m.Counts[ctx] != nil && m.Counts[ctx][next] > weight {
@@ -307,11 +322,22 @@ func Load(r io.Reader) (*NgramModel, error) {
 	if err := dec.Decode(m); err != nil {
 		return nil, fmt.Errorf("ngram: decode failed: %w", err)
 	}
+	// Validate Order is in a sane range before using it as a key-length constraint.
+	if m.Order < 1 || m.Order > 20 {
+		return nil, fmt.Errorf("ngram: invalid order %d in model file", m.Order)
+	}
 	if m.Counts == nil {
 		m.Counts = make(map[string]map[byte]uint32)
 	}
 	if m.Total == nil {
 		m.Total = make(map[string]uint32)
+	}
+	// Validate all context key lengths match Order-1 to detect corrupt/crafted files.
+	ctxLen := m.Order - 1
+	for ctx := range m.Counts {
+		if len(ctx) != ctxLen {
+			return nil, fmt.Errorf("ngram: corrupt model: context key length %d, expected %d", len(ctx), ctxLen)
+		}
 	}
 	return m, nil
 }
@@ -334,8 +360,11 @@ func isValidLabel(label string) bool {
 	if label[0] == '-' || label[len(label)-1] == '-' {
 		return false
 	}
-	for _, ch := range label {
-		if !unicode.IsLower(ch) && !unicode.IsDigit(ch) && ch != '-' {
+	// Use byte iteration: DNS labels are ASCII-only per RFC 1123.
+	// unicode.IsLower/IsDigit would accept non-ASCII code points.
+	for i := 0; i < len(label); i++ {
+		ch := label[i]
+		if !('a' <= ch && ch <= 'z') && !('0' <= ch && ch <= '9') && ch != '-' {
 			return false
 		}
 	}

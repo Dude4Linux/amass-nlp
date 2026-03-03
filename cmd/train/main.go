@@ -126,9 +126,11 @@ func trainFile(model *ngram.NgramModel, path string) (int64, error) {
 }
 
 // extractHostname attempts to parse a hostname from various line formats:
-// - Plain FQDN: "api.example.com"
-// - FDNS JSON:  {"name":"api.example.com",...}
-// - Zone file:  "api.example.com. 300 IN A 1.2.3.4"
+// - Plain FQDN:      "api.example.com"
+// - FDNS JSON:       {"name":"api.example.com",...}
+// - Tranco CSV:      "1,google.com"  (rank,fqdn — leading numeric field before comma)
+// - SecLists:        "5617 www"      (count label — leading numeric field before space)
+// - Zone file:       "api.example.com. 300 IN A 1.2.3.4"
 func extractHostname(line string) string {
 	// Try JSON format (Rapid7 FDNS)
 	if strings.HasPrefix(line, "{") {
@@ -141,16 +143,39 @@ func extractHostname(line string) string {
 		return ""
 	}
 
-	// Try zone file format (trailing dot, optional record data)
+	// Try Tranco CSV format: "RANK,fqdn" — first field is a decimal integer.
+	if idx := strings.IndexByte(line, ','); idx > 0 && isAllDigits(line[:idx]) {
+		return strings.TrimSuffix(line[idx+1:], ".")
+	}
+
+	// Try SecLists / zone file format (whitespace-separated).
 	if strings.ContainsAny(line, " \t") {
 		fields := strings.Fields(line)
+		// SecLists: "COUNT LABEL" — first field is a decimal integer.
+		if len(fields) >= 2 && isAllDigits(fields[0]) {
+			return strings.TrimSuffix(fields[1], ".")
+		}
+		// Zone file: "host.example.com. 300 IN A 1.2.3.4"
 		if len(fields) > 0 {
 			return strings.TrimSuffix(fields[0], ".")
 		}
 	}
 
-	// Plain hostname
+	// Plain hostname.
 	return strings.TrimSuffix(line, ".")
+}
+
+// isAllDigits reports whether s is a non-empty string of ASCII decimal digits.
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // multiFlag allows --input to be specified multiple times.
