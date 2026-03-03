@@ -1,0 +1,113 @@
+name: Train NLP Model
+
+on:
+  schedule:
+    # Weekly on Monday at 02:00 UTC
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      amass_version:
+        description: "amass version tag this model targets (e.g. v5.3.0)"
+        required: false
+        default: "latest"
+  repository_dispatch:
+    types: [train-model]
+
+permissions:
+  contents: write
+
+jobs:
+  train:
+    name: Train character n-gram model
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download Rapid7 FDNS dataset (latest)
+        # Rapid7 Open Data is publicly available at data.rapid7.com.
+        # The dataset is large (~10 GB compressed). We stream only the
+        # A-record file which contains ~3 billion hostnames.
+        run: |
+          mkdir -p data
+          # List latest FDNS A-record dataset and download it.
+          # We use curl with --max-filesize as a safeguard.
+          FDNS_URL=$(curl -sSf \
+            "https://opendata.rapid7.com/sonar.fdns_v2/" \
+            | grep -oP 'href="\Khttps://[^"]+fdns_a\.json\.gz' \
+            | tail -1)
+          if [ -n "$FDNS_URL" ]; then
+            echo "Downloading $FDNS_URL"
+            curl -L --max-filesize 15000000000 -o data/fdns_a.json.gz "$FDNS_URL" || true
+          else
+            echo "Could not determine FDNS URL; skipping Rapid7 dataset"
+          fi
+
+      - name: Download crt.sh CT log dump (recent, sampled)
+        # crt.sh provides a Postgres dump. We use the public API instead
+        # for a lightweight sample of recently-seen FQDNs.
+        run: |
+          mkdir -p data
+          # Fetch a broad sample of unique hostnames from crt.sh for the
+          # most common TLDs. The API returns JSON; we extract name_value.
+          for tld in com net org io dev app; do
+            curl -sSf \
+              "https://crt.sh/?q=%25.$tld&output=json&limit=10000" \
+              | python3 -c "
+          import json,sys
+          data=json.load(sys.stdin)
+          seen=set()
+          for e in data:
+              for n in e.get('name_value','').splitlines():
+                  n=n.strip().lstrip('*.')
+                  if n and n not in seen:
+                      seen.add(n)
+                      print(n)
+          " >> data/ct_hostnames.txt 2>/dev/null || true
+          done
+          echo "crt.sh lines: $(wc -l < data/ct_hostnames.txt)"
+
+      - name: Train model
+        run: |
+          INPUTS=""
+          [ -f data/fdns_a.json.gz ]     && INPUTS="$INPUTS --input data/fdns_a.json.gz"
+          [ -f data/ct_hostnames.txt ]   && INPUTS="$INPUTS --input data/ct_hostnames.txt"
+          if [ -z "$INPUTS" ]; then
+            echo "No training data available; aborting"
+            exit 1
+          fi
+          go run ./cmd/train \
+            $INPUTS \
+            --order 4 \
+            --output nlp_model.bin
+          ls -lh nlp_model.bin
+
+      - name: Generate release tag
+        id: tag
+        run: |
+          DATE=$(date +%Y%m%d)
+          AMASS_VER="${{ github.event.inputs.amass_version || 'latest' }}"
+          echo "tag=model-${DATE}-${AMASS_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release and upload model
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: "NLP Model ${{ steps.tag.outputs.tag }}"
+          body: |
+            Character 4-gram language model trained on:
+            - Rapid7 FDNS Open Data (A records)
+            - crt.sh Certificate Transparency log sample
+
+            Target amass version: ${{ github.event.inputs.amass_version || 'latest' }}
+
+            Generated: ${{ github.run_id }}
+          files: nlp_model.bin
+          make_latest: true
