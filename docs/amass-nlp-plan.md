@@ -266,8 +266,28 @@ options:
 Shared codec (same `NgramModel` struct). Used by all cmd/ tools and by amass (once published).
 
 ### `cmd/train/main.go`
-Streaming trainer CLI. Handles plain text, gzip, SecLists `COUNT LABEL` format, Tranco
-`RANK,FQDN` CSV format, FDNS JSON, and zone files.
+Streaming trainer CLI. Reads corpora via `pkg/corpus` (plain text, gzip, SecLists
+`COUNT LABEL` format, Tranco `RANK,FQDN` CSV format, FDNS JSON, and zone files).
+
+### `pkg/corpus/corpus.go` *(new)*
+Shared corpus reader: gzip auto-detection, streaming scan, and `ExtractHostname` for the
+dataset line formats above. Used by both `cmd/train` and `cmd/vocab`.
+
+### `pkg/vocab/{vocab.go,build.go}` *(new)*
+Locale vocabulary subsystem. `vocab.go` defines `WeightedToken`/`LocaleVocab`/`Bundle` and
+their gob I/O — the field names are kept identical to the amass plugin's
+`engine/plugins/nlp/vocab.go` so the bundle round-trips across repos by gob's field-name
+matching (verified against the plugin's loader). `build.go` is the differential-frequency
+extractor: a hand-curated public-suffix table (no external dependency) splits each host into
+subdomain + registered domain, classifies it into a locale group or the gTLD baseline, and a
+label's weight becomes the log-odds of its in-locale vs baseline frequency.
+
+### `cmd/vocab/main.go` *(new)*
+```
+go run ./cmd/vocab --input ct_hostnames.txt --min-count 10 --top 2000 --output nlp_vocab.bin
+```
+Builds `nlp_vocab.bin` (and optional per-country `nlp_vocab_<cc>.bin` files) from FQDN corpora.
+Best fed Certificate Transparency data; bare-label wordlists carry no locale signal.
 
 ### `cmd/mkdelta/main.go` *(new)*
 ```
@@ -292,11 +312,12 @@ Steps:
 2. Run `cmd/aggregate` → `aggregated_contribs.bin`
 3. Download SecLists `subdomains-top1million-full.7z` (~8.5 MB); hard-fail if < 1,000,000 lines
 4. Download Tranco top-1M-with-subdomains CSV; hard-fail if < 500,000 lines
-5. Download crt.sh CT log sample (6 TLDs × 10,000 results)
+5. Download crt.sh CT log sample (gTLD baseline + bundled locale ccTLDs × 10,000 results)
 6. Run `cmd/train --input aggregated_contribs.bin --input seclists-1m.txt --input tranco-1m.txt --input ct_hostnames.txt --output nlp_model.bin`
-7. Run `cmd/mkdelta --prev prev_model.bin --new nlp_model.bin --output nlp_delta_YYYYMMDD.bin`
-8. Commit updated `prev_model.bin` to repo
-9. Create GitHub Release; upload `nlp_model.bin` and `nlp_delta_YYYYMMDD.bin` as assets
+7. Run `cmd/vocab --input ct_hostnames.txt --input tranco.csv --output nlp_vocab.bin` (omitted if no locale-specific tokens)
+8. Run `cmd/mkdelta --prev prev_model.bin --new nlp_model.bin --output nlp_delta_YYYYMMDD.bin`
+9. Commit updated `prev_model.bin` to repo
+10. Create GitHub Release; upload `nlp_model.bin`, `nlp_delta_YYYYMMDD.bin`, and `nlp_vocab.bin` as assets
 
 > **Note on training data:** Rapid7 Open Data FDNS was the original intended source but
 > access is no longer freely available. SecLists and Tranco together provide broader
@@ -322,7 +343,12 @@ Steps:
 | amass | `resources/config.yaml` | MODIFY (add nlp: block) |
 | amass | `.github/workflows/goreleaser.yml` | MODIFY (model download step) |
 | amass-nlp | `pkg/ngram/ngram.go` | NEW |
+| amass-nlp | `pkg/corpus/corpus.go` | NEW (shared corpus reader) |
+| amass-nlp | `pkg/vocab/{vocab,build}.go` | NEW (locale vocabulary codec + extractor) |
+| amass | `engine/plugins/nlp/vocab.go` | NEW (vocab loader/sampler; shared codec) |
+| amass | `resources/nlp_vocab.bin` | NEW (from amass-nlp release) |
 | amass-nlp | `cmd/train/main.go` | NEW |
+| amass-nlp | `cmd/vocab/main.go` | NEW (locale vocabulary builder) |
 | amass-nlp | `cmd/mkdelta/main.go` | NEW |
 | amass-nlp | `cmd/aggregate/main.go` | NEW |
 | amass-nlp | `.github/workflows/train.yml` | NEW |

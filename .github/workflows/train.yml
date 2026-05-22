@@ -102,10 +102,14 @@ jobs:
           fi
 
       - name: Download crt.sh CT log dump (recent, sampled)
-        # Lightweight live sample of recently-seen FQDNs from the crt.sh public API.
+        # Lightweight live sample of recently-seen FQDNs from the crt.sh public API. This is
+        # the main subdomain source for both the character model and the locale vocabulary, so
+        # the TLD list spans the international gTLD baseline (com/net/org/io) plus the bundled
+        # locale ccTLDs (de/fr/jp/...). cmd/vocab derives per-locale tokens by their frequency
+        # in a ccTLD relative to that baseline.
         run: |
           mkdir -p data
-          for tld in com net org io dev app; do
+          for tld in com net org io dev app de at fr es pt br jp ru cn kr in; do
             curl -sSf \
               "https://crt.sh/?q=%25.$tld&output=json&limit=10000" \
               | python3 -c "
@@ -138,6 +142,27 @@ jobs:
             --order 4 \
             --output nlp_model.bin
           ls -lh nlp_model.bin
+
+      - name: Build locale vocabulary bundle
+        # Derive per-locale subdomain vocabularies by differential frequency from the FQDN
+        # corpora (CT logs + Tranco; SecLists is excluded — it has no registrable domains, so
+        # no locale can be inferred). The bundle is gob-encoded and wire-compatible with the
+        # amass NLP plugin. A sparse sample may yield no locale-specific tokens; that is not
+        # fatal, the vocabulary asset is simply omitted from the release in that case.
+        run: |
+          INPUTS=""
+          [ -f data/ct_hostnames.txt ] && INPUTS="$INPUTS --input data/ct_hostnames.txt"
+          [ -f data/tranco.csv ]       && INPUTS="$INPUTS --input data/tranco.csv"
+          if [ -z "$INPUTS" ]; then
+            echo "No FQDN corpora for vocabulary; skipping"
+            exit 0
+          fi
+          if go run ./cmd/vocab $INPUTS --min-count 10 --top 2000 --output nlp_vocab.bin; then
+            ls -lh nlp_vocab.bin
+            echo "VOCAB_FILE=nlp_vocab.bin" >> "$GITHUB_ENV"
+          else
+            echo "Vocabulary build produced no locale-specific tokens; omitting asset"
+          fi
 
       - name: Compute model delta
         run: |
@@ -182,10 +207,16 @@ jobs:
             - crt.sh Certificate Transparency log sample
             - Operator contributions (if any received since last run)
 
+            Locale vocabulary bundle (`nlp_vocab.bin`, when present):
+            per-locale subdomain tokens derived by differential frequency from the
+            ccTLD/baseline CT sample; consumed by the amass NLP plugin alongside the
+            character model.
+
             Target amass version: ${{ github.event.inputs.amass_version || 'latest' }}
 
             Generated: ${{ github.run_id }}
           files: |
             nlp_model.bin
             ${{ env.DELTA_FILE }}
+            ${{ env.VOCAB_FILE }}
           make_latest: true

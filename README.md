@@ -29,8 +29,17 @@ amass-nlp/
 ├── pkg/ngram/
 │   ├── ngram.go        # NgramModel: Train, Generate, Score, Reinforce, Merge, Save, Load
 │   └── ngram_test.go   # Unit tests and perplexity benchmark
+├── pkg/corpus/
+│   ├── corpus.go       # Shared corpus reader: gzip/stream + hostname extraction
+│   └── corpus_test.go
+├── pkg/vocab/
+│   ├── vocab.go        # LocaleVocab/Bundle types + gob I/O (wire-compatible with the plugin)
+│   ├── build.go        # Differential-frequency extractor: public-suffix split + log-odds
+│   └── *_test.go
 ├── cmd/train/
 │   └── main.go         # Streaming trainer CLI
+├── cmd/vocab/
+│   └── main.go         # Locale vocabulary bundle builder CLI
 ├── cmd/mkdelta/
 │   └── main.go         # Computes marginal counts between two model versions
 ├── cmd/aggregate/
@@ -128,6 +137,7 @@ go build ./...
 
 # Build individual tools
 go build -o train   ./cmd/train
+go build -o vocab   ./cmd/vocab
 go build -o mkdelta ./cmd/mkdelta
 go build -o aggregate ./cmd/aggregate
 ```
@@ -151,6 +161,34 @@ Usage:
 Reads hostname files line by line (O(1) memory per line), extracts every DNS label from
 every hostname, and trains the model. Supports multiple input files in any combination
 of the formats listed below.
+
+### `cmd/vocab` — Locale vocabulary builder
+
+Builds the locale-conditioned subdomain vocabulary bundle (`nlp_vocab.bin`) consumed by the
+Amass NLP plugin. Where the character model learns the *shape* of labels, the vocabulary
+supplies the actual locale-characteristic words a domain in a given region tends to use
+(e.g. German `impressum`/`anmeldung`, Japanese romaji `saiyo`).
+
+```
+Usage:
+  go run ./cmd/vocab \
+    --input ct_hostnames.txt [--input <file> ...] \
+    --min-count 10           \  # minimum in-locale occurrences for a token (default 5)
+    --top       2000         \  # max tokens per locale, by score (default 1000; 0 = all)
+    --alpha     0.5          \  # log-odds smoothing constant (default 0.5)
+    --output    nlp_vocab.bin \
+    --per-country-dir ./out      # optional: also write nlp_vocab_<cc>.bin per country
+```
+
+Each host is classified by its public suffix into a locale group (a ccTLD such as `.de`, with
+language-sharing neighbours folded in — e.g. Austria's `.at` under German, Brazil's `.com.br`
+under Portuguese) or the international gTLD baseline (`.com`/`.net`/`.org`/...). For every
+locale, a label's weight is the **log-odds** of its in-locale frequency versus the baseline;
+labels that are over-represented in the locale are kept. Universally common labels (`www`,
+`mail`, `api`) cancel against the baseline and are excluded — those are already covered by
+brute-force wordlists and the character model. Best fed Certificate Transparency corpora
+(full FQDNs with real subdomains); bare-label wordlists like SecLists carry no locale signal.
+The bundle is gob-encoded and wire-compatible with the plugin's loader.
 
 ### `cmd/mkdelta` — Delta computation
 
@@ -346,14 +384,17 @@ Steps:
    hard-fails if the extracted file has fewer than 1,000,000 lines
 4. **Download Tranco** — `top-1m-incl-subdomains.csv.zip` from tranco-list.eu;
    hard-fails if fewer than 500,000 lines
-5. **Sample crt.sh** — fetches up to 10,000 recent FQDNs per TLD for 6 TLDs
+5. **Sample crt.sh** — fetches up to 10,000 recent FQDNs per TLD across the international
+   gTLD baseline (com/net/org/io) and the bundled locale ccTLDs (de/fr/jp/...)
 6. **Train model** — runs `cmd/train` on all available inputs; produces `nlp_model.bin`
-7. **Compute delta** — runs `cmd/mkdelta` against `prev_model.bin`; produces
+7. **Build vocabulary** — runs `cmd/vocab` on the FQDN corpora (CT logs + Tranco); produces
+   `nlp_vocab.bin`, or is omitted if the sample yields no locale-specific tokens
+8. **Compute delta** — runs `cmd/mkdelta` against `prev_model.bin`; produces
    `nlp_delta_YYYYMMDD.bin`
-8. **Update baseline** — commits the new `nlp_model.bin` as `prev_model.bin` with
+9. **Update baseline** — commits the new `nlp_model.bin` as `prev_model.bin` with
    `[skip ci]` for the next monthly delta
-9. **Create GitHub Release** — publishes both `nlp_model.bin` and the delta file as
-   assets under the tag `model-YYYYMMDD-<amass-version>`
+10. **Create GitHub Release** — publishes `nlp_model.bin`, the delta file, and (when present)
+    `nlp_vocab.bin` as assets under the tag `model-YYYYMMDD-<amass-version>`
 
 SHA256 checksums for all downloaded files are logged to the CI output as an audit trail.
 All GitHub Actions are pinned to specific commit SHAs to prevent supply-chain substitution.
@@ -367,8 +408,10 @@ downloads the latest `nlp_model.bin` asset before packaging its binaries.
 amass-nlp (this repo)                    owasp-amass/amass
 ─────────────────────────────────────    ──────────────────────────────────
 cmd/train  → nlp_model.bin           →   resources/nlp_model.bin  (base layer)
+cmd/vocab  → nlp_vocab.bin           →   resources/nlp_vocab.bin  (locale vocabulary)
 cmd/mkdelta → nlp_delta_YYYYMMDD.bin →   ~/.config/amass/nlp_ci_patch.bin (CI layer)
 pkg/ngram/ngram.go                   →   engine/plugins/nlp/model.go (shared codec)
+pkg/vocab/vocab.go                   →   engine/plugins/nlp/vocab.go (shared codec)
 ```
 
 The Amass plugin contains a private copy of the model codec (same algorithm, unexported
